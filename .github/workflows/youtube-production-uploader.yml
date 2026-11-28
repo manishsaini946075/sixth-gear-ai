@@ -27,33 +27,34 @@ jobs:
           token_format: access_token
           access_token_scopes: https://www.googleapis.com/auth/drive
 
-      - name: Install upload dependencies
+      - name: Install dependencies
         run: |
           python -m pip install --disable-pip-version-check \
             google-api-python-client google-auth requests
 
-      - name: Process one approved video
+      - name: Process approved video
+        shell: bash
         env:
           DRIVE_TOKEN: ${{ steps.auth.outputs.access_token }}
           CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
           CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
           REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
-        shell: bash
         run: |
           set -euo pipefail
 
           python - <<'PY'
           import os
           import json
+          import io
           import requests
+
           from datetime import datetime, timezone
           from pathlib import Path
           from google.oauth2.credentials import Credentials
           from googleapiclient.discovery import build
-          from googleapiclient.http import MediaFileUpload
+          from googleapiclient.http import MediaFileUpload, MediaIoBaseUpload
 
           API = "https://www.googleapis.com/drive/v3"
-          UPLOAD_API = "https://www.googleapis.com/upload/drive/v3"
           DRIVE_TOKEN = os.environ["DRIVE_TOKEN"]
 
           session = requests.Session()
@@ -65,15 +66,6 @@ jobs:
               response = session.get(
                   f"{API}/{path}",
                   params=params,
-                  timeout=60
-              )
-              response.raise_for_status()
-              return response.json()
-
-          def drive_post(path, payload):
-              response = session.post(
-                  f"{API}/{path}",
-                  json=payload,
                   timeout=60
               )
               response.raise_for_status()
@@ -95,6 +87,7 @@ jobs:
                   "mimeType='application/vnd.google-apps.folder' "
                   "and trashed=false"
               )
+
               if parent:
                   query += f" and '{parent}' in parents"
 
@@ -103,9 +96,12 @@ jobs:
                   "fields": "files(id,name)",
                   "pageSize": 20
               })
+
               folders = result.get("files", [])
+
               if not folders:
-                  raise RuntimeError(f"Drive folder not found: {name}")
+                  raise RuntimeError(f"Folder not found: {name}")
+
               return folders[0]["id"]
 
           def get_file(file_id):
@@ -117,6 +113,7 @@ jobs:
               current = get_file(file_id)
               properties = current.get("appProperties", {})
               properties.update(updates)
+
               return drive_patch(
                   f"files/{file_id}",
                   {"appProperties": properties},
@@ -128,12 +125,12 @@ jobs:
               parents = current.get("parents", [])
 
               if published_id in parents:
-                  print("Video is already in 06_PUBLISHED.")
+                  print("Video already in 06_PUBLISHED.")
                   return
 
               if approved_id not in parents:
                   raise RuntimeError(
-                      "Video is not in the expected approved/published folder. "
+                      "Video is not in expected folder. "
                       "Manual review required."
                   )
 
@@ -147,69 +144,135 @@ jobs:
                   timeout=60
               )
               response.raise_for_status()
+
               print("Video moved to 06_PUBLISHED.")
 
           def create_report(file_id, file_name, video_id, reports_id):
+              report_name = f"sixth-gear-upload-{video_id}.json"
+
+              # Reuse an existing report if a previous attempt created it.
+              existing = drive_get("files", {
+                  "q": (
+                      f"name='{report_name}' and "
+                      f"'{reports_id}' in parents and trashed=false"
+                  ),
+                  "fields": "files(id,name)",
+                  "pageSize": 10
+              }).get("files", [])
+
+              if existing:
+                  print("Existing publication report found.")
+                  return existing[0]["id"]
+
               report = {
                   "project": "SIXTH GEAR VI",
                   "source_file": file_name,
                   "drive_file_id": file_id,
                   "youtube_video_id": video_id,
-                  "youtube_url": f"https://www.youtube.com/watch?v={video_id}",
+                  "youtube_url": (
+                      f"https://www.youtube.com/watch?v={video_id}"
+                  ),
                   "privacy": "private",
                   "status": "uploaded",
-                  "uploaded_at": datetime.now(timezone.utc).isoformat()
+                  "uploaded_at": datetime.now(
+                      timezone.utc
+                  ).isoformat()
               }
 
               metadata = {
-                  "name": f"sixth-gear-upload-{video_id}.json",
+                  "name": report_name,
                   "mimeType": "application/json",
                   "parents": [reports_id]
               }
 
-              created = drive_post("files", metadata)
+              # Google API client handles the multipart upload correctly.
+              drive_service = build(
+                  "drive",
+                  "v3",
+                  credentials=Credentials(token=DRIVE_TOKEN),
+                  cache_discovery=False
+              )
+
+              media = MediaIoBaseUpload(
+                  io.BytesIO(
+                      json.dumps(report, indent=2).encode("utf-8")
+                  ),
+                  mimetype="application/json",
+                  resumable=False
+              )
+
+              created = drive_service.files().create(
+                  body=metadata,
+                  media_body=media,
+                  fields="id,name"
+              ).execute()
+
               report_id = created["id"]
 
-              response = session.patch(
-                  f"{UPLOAD_API}/files/{report_id}",
-                  params={"uploadType": "media"},
-                  data=json.dumps(report, indent=2),
-                  headers={"Content-Type": "application/json"},
-                  timeout=60
-              )
-              response.raise_for_status()
+              print("Publication report created:", report_id)
+
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+
+              if summary_path:
+                  with open(
+                      summary_path, "a", encoding="utf-8"
+                  ) as summary:
+                      summary.write(
+                          "## SIXTH GEAR VI — Upload Report\n\n"
+                      )
+                      summary.write(f"- Video: {file_name}\n")
+                      summary.write(f"- YouTube ID: {video_id}\n")
+                      summary.write(
+                          f"- Link: https://www.youtube.com/watch?v={video_id}\n"
+                      )
+                      summary.write("- Privacy: PRIVATE\n")
+                      summary.write("- Status: Uploaded successfully\n")
+
               return report_id
 
-          def finalize(file_id, file_name, approved_id,
-                       published_id, reports_id):
+          def finalize(
+              file_id,
+              file_name,
+              approved_id,
+              published_id,
+              reports_id
+          ):
               current = get_file(file_id)
               properties = current.get("appProperties", {})
               video_id = properties.get("youtubeVideoId")
 
               if not video_id:
                   raise RuntimeError(
-                      "Uploaded status exists without YouTube Video ID. "
-                      "Manual review required."
+                      "Missing YouTube Video ID. Manual review required."
                   )
 
               report_id = properties.get("sixthGearReportId")
 
               if not report_id:
                   print("Creating publication report...")
+
                   report_id = create_report(
-                      file_id, file_name, video_id, reports_id
+                      file_id,
+                      file_name,
+                      video_id,
+                      reports_id
                   )
+
                   save_properties(file_id, {
                       "sixthGearReportId": report_id
                   })
 
               move_to_published(
-                  file_id, approved_id, published_id
+                  file_id,
+                  approved_id,
+                  published_id
               )
 
-              print("YouTube video ID:", video_id)
-              print("YouTube URL:",
-                    f"https://www.youtube.com/watch?v={video_id}")
+              print("YouTube Video ID:", video_id)
+              print(
+                  "YouTube URL:",
+                  f"https://www.youtube.com/watch?v={video_id}"
+              )
               print("Drive report ID:", report_id)
               print("Publication record completed.")
 
@@ -223,9 +286,13 @@ jobs:
           print("All required Drive folders verified.")
 
           result = drive_get("files", {
-              "q": f"'{approved_id}' in parents and "
-                   "mimeType contains 'video/' and trashed=false",
-              "fields": "files(id,name,mimeType,size,parents,appProperties)",
+              "q": (
+                  f"'{approved_id}' in parents and "
+                  "mimeType contains 'video/' and trashed=false"
+              ),
+              "fields": (
+                  "files(id,name,mimeType,size,parents,appProperties)"
+              ),
               "pageSize": 100
           })
 
@@ -233,7 +300,7 @@ jobs:
           print("Videos in approved folder:", len(videos))
 
           if not videos:
-              print("No approved videos. Nothing to upload.")
+              print("No approved videos. Nothing to process.")
               raise SystemExit(0)
 
           selected = None
@@ -243,16 +310,22 @@ jobs:
               status = props.get("sixthGearStatus", "")
 
               if status == "uploaded":
-                  print("Found an already-uploaded video.")
+                  print("Already uploaded video found.")
+                  print("Repairing report/archive only.")
+
                   finalize(
-                      video["id"], video["name"], approved_id,
-                      published_id, reports_id
+                      video["id"],
+                      video["name"],
+                      approved_id,
+                      published_id,
+                      reports_id
                   )
+
                   raise SystemExit(0)
 
               if status == "uploading":
                   print("Upload status is uploading.")
-                  print("Skipping to prevent a possible duplicate.")
+                  print("Skipping to prevent duplicate upload.")
                   raise SystemExit(0)
 
               if status == "approved":
@@ -261,7 +334,6 @@ jobs:
 
           if selected is None:
               print("No eligible approved video found.")
-              print("No upload performed.")
               raise SystemExit(0)
 
           file_id = selected["id"]
@@ -270,7 +342,7 @@ jobs:
           print("Selected video:", file_name)
           print("Drive File ID:", file_id)
 
-          # Save the lock before starting YouTube upload.
+          # Lock before starting YouTube upload.
           save_properties(file_id, {
               "sixthGearStatus": "uploading",
               "sixthGearUploadStartedAt":
@@ -279,8 +351,9 @@ jobs:
 
           print("Status saved: uploading")
 
-          # Download source from Drive.
+          # Download source video from Drive.
           local_file = Path("source-video.mp4")
+
           response = session.get(
               f"{API}/files/{file_id}",
               params={"alt": "media"},
@@ -294,12 +367,19 @@ jobs:
                   if chunk:
                       output.write(chunk)
 
-          if not local_file.exists() or local_file.stat().st_size == 0:
+          if (
+              not local_file.exists()
+              or local_file.stat().st_size == 0
+          ):
               raise RuntimeError("Downloaded video is empty.")
 
-          print("Video downloaded:", local_file.stat().st_size, "bytes")
+          print(
+              "Video downloaded:",
+              local_file.stat().st_size,
+              "bytes"
+          )
 
-          # Refresh YouTube OAuth access token.
+          # Refresh YouTube OAuth token.
           token_response = requests.post(
               "https://oauth2.googleapis.com/token",
               data={
@@ -317,12 +397,15 @@ jobs:
           )
 
           youtube = build(
-              "youtube", "v3",
+              "youtube",
+              "v3",
               credentials=credentials,
               cache_discovery=False
           )
 
-          title = "GTA 6 Gameplay Moments 🔥 #shorts | SIXTH GEAR VI"
+          title = (
+              "GTA 6 Gameplay Moments 🔥 #shorts | SIXTH GEAR VI"
+          )
 
           description = (
               "GTA 6 gameplay highlights!\n\n"
@@ -338,13 +421,14 @@ jobs:
                   "description": description,
                   "categoryId": "20",
                   "tags": [
-                      "GTA6", "GTA6Shorts",
-                      "Gaming", "SIXTHGEARVI"
+                      "GTA6",
+                      "GTA6Shorts",
+                      "Gaming",
+                      "SIXTHGEARVI"
                   ]
               },
               "status": {
-                  "privacyStatus": "private",
-                  "selfDeclaredMadeForKids": False
+                  "privacyStatus": "private"
               }
           }
 
@@ -365,21 +449,24 @@ jobs:
           print("===== YOUTUBE PRIVATE UPLOAD STARTED =====")
 
           upload_response = None
+
           while upload_response is None:
               progress, upload_response = upload_request.next_chunk(
                   num_retries=5
               )
+
               if progress:
                   print(
-                      f"Upload progress: "
+                      "Upload progress:",
                       f"{int(progress.progress() * 100)}%"
                   )
 
           youtube_id = upload_response["id"]
+
           print("YouTube upload successful!")
           print("YouTube Video ID:", youtube_id)
 
-          # Save success BEFORE moving or reporting.
+          # Save YouTube ID before report/archive operations.
           save_properties(file_id, {
               "sixthGearStatus": "uploaded",
               "youtubeVideoId": youtube_id,
@@ -389,13 +476,14 @@ jobs:
 
           print("Uploaded status and YouTube ID saved.")
 
-          # Finish archive and report. A later run can repair these
-          # steps without uploading the video again.
           finalize(
-              file_id, file_name, approved_id,
-              published_id, reports_id
+              file_id,
+              file_name,
+              approved_id,
+              published_id,
+              reports_id
           )
 
-          print("===== PRODUCTION UPLOAD COMPLETED =====")
+          print("===== PRODUCTION UPLOADER COMPLETED =====")
           print("Privacy: PRIVATE")
           PY
