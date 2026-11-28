@@ -22,15 +22,18 @@ jobs:
           token_format: access_token
           access_token_scopes: https://www.googleapis.com/auth/drive
 
-      - name: Create write-access test report
+      - name: Verify folders and create test report
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        shell: bash
         run: |
           set -euo pipefail
 
           API="https://www.googleapis.com/drive/v3"
 
-          ROOT=$(curl -fsSG "$API/files" \
+          echo "===== STEP 1: Checking root folder ====="
+
+          ROOT=$(curl --silent --show-error --fail-with-body -G "$API/files" \
             -H "Authorization: Bearer $ACCESS_TOKEN" \
             --data-urlencode "q=name='SIXTH_GEAR_VI' and mimeType='application/vnd.google-apps.folder' and trashed=false" \
             --data-urlencode "fields=files(id,name)" \
@@ -39,7 +42,11 @@ jobs:
           ROOT_ID=$(echo "$ROOT" | jq -r '.files[0].id // empty')
           test -n "$ROOT_ID"
 
-          REPORTS=$(curl -fsSG "$API/files" \
+          echo "Root folder found."
+
+          echo "===== STEP 2: Checking reports folder ====="
+
+          REPORTS=$(curl --silent --show-error --fail-with-body -G "$API/files" \
             -H "Authorization: Bearer $ACCESS_TOKEN" \
             --data-urlencode "q=name='07_REPORTS' and mimeType='application/vnd.google-apps.folder' and '$ROOT_ID' in parents and trashed=false" \
             --data-urlencode "fields=files(id,name)" \
@@ -48,16 +55,20 @@ jobs:
           REPORTS_ID=$(echo "$REPORTS" | jq -r '.files[0].id // empty')
           test -n "$REPORTS_ID"
 
-          printf 'SIXTH GEAR VI Drive write access verified.\n' > report.txt
+          echo "Reports folder found."
 
-          curl -fsS \
+          echo "===== STEP 3: Creating test file ====="
+
+          curl --silent --show-error --fail-with-body \
             -X POST \
-            "$API/files?uploadType=multipart&fields=id,name" \
+            "$API/files?fields=id,name" \
             -H "Authorization: Bearer $ACCESS_TOKEN" \
-            -F "metadata={\"name\":\"drive-write-access-test.txt\",\"mimeType\":\"text/plain\",\"parents\":[\"$REPORTS_ID\"]};type=application/json" \
-            -F "file=@report.txt;type=text/plain" \
+            -H "Content-Type: application/json" \
+            -d "{\"name\":\"drive-write-access-test.txt\",\"mimeType\":\"text/plain\",\"parents\":[\"$REPORTS_ID\"]}" \
             -o result.json
 
-          echo "===== DRIVE WRITE TEST ====="
+          echo "===== DRIVE WRITE TEST RESULT ====="
+
           jq -r '"Created file: \(.name)", "File ID: \(.id)"' result.json
+
           echo "Drive write access successful!"
