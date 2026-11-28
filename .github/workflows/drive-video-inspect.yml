@@ -1,0 +1,67 @@
+
+name: SIXTH GEAR VI - Video Inspector
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  inspect-video:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Authenticate with Google Cloud
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/drive.readonly
+
+      - name: Inspect incoming videos
+        env:
+          DRIVE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          API="https://www.googleapis.com/drive/v3/files"
+
+          root=$(curl -fsSG "$API" \
+            -H "Authorization: Bearer $DRIVE_ACCESS_TOKEN" \
+            --data-urlencode "q=name='SIXTH_GEAR_VI' and mimeType='application/vnd.google-apps.folder' and trashed=false" \
+            --data-urlencode "fields=files(id)" \
+            --data-urlencode "pageSize=100")
+
+          root_id=$(echo "$root" | jq -r '.files[0].id // empty')
+          test -n "$root_id" || { echo "Main folder not found"; exit 1; }
+
+          incoming=$(curl -fsSG "$API" \
+            -H "Authorization: Bearer $DRIVE_ACCESS_TOKEN" \
+            --data-urlencode "q='$root_id' in parents and name='01_INCOMING' and mimeType='application/vnd.google-apps.folder' and trashed=false" \
+            --data-urlencode "fields=files(id)" \
+            --data-urlencode "pageSize=100")
+
+          folder_id=$(echo "$incoming" | jq -r '.files[0].id // empty')
+          test -n "$folder_id" || { echo "Incoming folder not found"; exit 1; }
+
+          files=$(curl -fsSG "$API" \
+            -H "Authorization: Bearer $DRIVE_ACCESS_TOKEN" \
+            --data-urlencode "q='$folder_id' in parents and mimeType contains 'video/' and trashed=false" \
+            --data-urlencode "fields=files(id,name,mimeType,size,videoMediaMetadata,modifiedTime)" \
+            --data-urlencode "pageSize=100")
+
+          echo "===== VIDEO INSPECTION REPORT ====="
+
+          echo "$files" | jq -r '
+            .files[]? |
+            "Name: \(.name)\nFormat: \(.mimeType)\nSize: \((.size // "Unknown") | tostring) bytes\nResolution: \((.videoMediaMetadata.width // "Unknown") | tostring)x\((.videoMediaMetadata.height // "Unknown") | tostring)\nDuration: \((.videoMediaMetadata.durationMillis // "Unknown") | tostring) ms\nFile ID: \(.id)\n------------------------------"
+          '
+
+          count=$(echo "$files" | jq '.files | length')
+          echo "Videos inspected: $count"
+          echo "Video inspection completed!"
