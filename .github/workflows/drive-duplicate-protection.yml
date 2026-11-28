@@ -1,0 +1,124 @@
+
+name: SIXTH GEAR VI - Duplicate Protection Registry
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: sixth-gear-vi-duplicate-registry
+  cancel-in-progress: false
+
+jobs:
+  register-approved-videos:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Authenticate with Google Drive
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/drive
+
+      - name: Register approved videos safely
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          API="https://www.googleapis.com/drive/v3"
+
+          echo "===== SIXTH GEAR VI DUPLICATE REGISTRY ====="
+
+          echo "Finding project root..."
+
+          ROOT=$(curl --silent --show-error --fail-with-body -G "$API/files" \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            --data-urlencode "q=name='SIXTH_GEAR_VI' and mimeType='application/vnd.google-apps.folder' and trashed=false" \
+            --data-urlencode "fields=files(id,name)" \
+            --data-urlencode "pageSize=10")
+
+          ROOT_ID=$(echo "$ROOT" | jq -r '.files[0].id // empty')
+          test -n "$ROOT_ID"
+
+          echo "Root folder verified."
+
+          echo "Finding approved folder..."
+
+          APPROVED=$(curl --silent --show-error --fail-with-body -G "$API/files" \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            --data-urlencode "q=name='04_APPROVED' and mimeType='application/vnd.google-apps.folder' and '$ROOT_ID' in parents and trashed=false" \
+            --data-urlencode "fields=files(id,name)" \
+            --data-urlencode "pageSize=10")
+
+          APPROVED_ID=$(echo "$APPROVED" | jq -r '.files[0].id // empty')
+          test -n "$APPROVED_ID"
+
+          echo "Approved folder verified."
+
+          echo "Scanning approved videos..."
+
+          RESULT=$(curl --silent --show-error --fail-with-body -G "$API/files" \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            --data-urlencode "q='$APPROVED_ID' in parents and mimeType contains 'video/' and trashed=false" \
+            --data-urlencode "fields=files(id,name,mimeType,appProperties)" \
+            --data-urlencode "pageSize=1000")
+
+          COUNT=$(echo "$RESULT" | jq '.files | length')
+
+          echo "Videos found: $COUNT"
+
+          REGISTERED=0
+          PRESERVED=0
+
+          while IFS= read -r FILE; do
+            FILE_ID=$(echo "$FILE" | jq -r '.id')
+            FILE_NAME=$(echo "$FILE" | jq -r '.name')
+            OLD_STATUS=$(echo "$FILE" | jq -r '.appProperties.sixthGearStatus // empty')
+
+            echo "--------------------------------"
+            echo "Video: $FILE_NAME"
+            echo "Drive ID: $FILE_ID"
+
+            if [ -n "$OLD_STATUS" ]; then
+              echo "Existing status: $OLD_STATUS"
+              echo "Existing status preserved."
+              PRESERVED=$((PRESERVED + 1))
+              continue
+            fi
+
+            echo "Registering video as approved..."
+
+            PAYLOAD=$(echo "$FILE" | jq \
+              '{appProperties: ((.appProperties // {}) + {sixthGearStatus:"approved"})}')
+
+            UPDATED=$(curl --silent --show-error --fail-with-body \
+              -X PATCH \
+              "$API/files/$FILE_ID?fields=id,name,appProperties" \
+              -H "Authorization: Bearer $ACCESS_TOKEN" \
+              -H "Content-Type: application/json" \
+              -d "$PAYLOAD")
+
+            NEW_STATUS=$(echo "$UPDATED" | jq -r '.appProperties.sixthGearStatus // empty')
+
+            test "$NEW_STATUS" = "approved"
+
+            echo "Status verified: $NEW_STATUS"
+
+            REGISTERED=$((REGISTERED + 1))
+
+          done < <(echo "$RESULT" | jq -c '.files[]')
+
+          echo "================================"
+          echo "REGISTRY SUMMARY"
+          echo "Videos found: $COUNT"
+          echo "Newly registered: $REGISTERED"
+          echo "Existing statuses preserved: $PRESERVED"
+          echo "Duplicate registry completed!"
