@@ -1,0 +1,63 @@
+
+name: SIXTH GEAR VI - Drive Write Access Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  test-drive-write:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Authenticate with Google Drive
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/drive
+
+      - name: Create write-access test report
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          set -euo pipefail
+
+          API="https://www.googleapis.com/drive/v3"
+
+          ROOT=$(curl -fsSG "$API/files" \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            --data-urlencode "q=name='SIXTH_GEAR_VI' and mimeType='application/vnd.google-apps.folder' and trashed=false" \
+            --data-urlencode "fields=files(id,name)" \
+            --data-urlencode "pageSize=10")
+
+          ROOT_ID=$(echo "$ROOT" | jq -r '.files[0].id // empty')
+          test -n "$ROOT_ID"
+
+          REPORTS=$(curl -fsSG "$API/files" \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            --data-urlencode "q=name='07_REPORTS' and mimeType='application/vnd.google-apps.folder' and '$ROOT_ID' in parents and trashed=false" \
+            --data-urlencode "fields=files(id,name)" \
+            --data-urlencode "pageSize=10")
+
+          REPORTS_ID=$(echo "$REPORTS" | jq -r '.files[0].id // empty')
+          test -n "$REPORTS_ID"
+
+          printf 'SIXTH GEAR VI Drive write access verified.\n' > report.txt
+
+          curl -fsS \
+            -X POST \
+            "$API/files?uploadType=multipart&fields=id,name" \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            -F "metadata={\"name\":\"drive-write-access-test.txt\",\"mimeType\":\"text/plain\",\"parents\":[\"$REPORTS_ID\"]};type=application/json" \
+            -F "file=@report.txt;type=text/plain" \
+            -o result.json
+
+          echo "===== DRIVE WRITE TEST ====="
+          jq -r '"Created file: \(.name)", "File ID: \(.id)"' result.json
+          echo "Drive write access successful!"
