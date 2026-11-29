@@ -17,7 +17,7 @@ concurrency:
 jobs:
   register-approved-videos:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
       - name: Authenticate with Google Drive
@@ -29,7 +29,7 @@ jobs:
           token_format: access_token
           access_token_scopes: https://www.googleapis.com/auth/drive
 
-      - name: Safely audit approved videos
+      - name: Safe duplicate registry
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
         shell: bash
@@ -40,7 +40,7 @@ jobs:
 
           echo "===== SIXTH GEAR VI SAFE REGISTRY ====="
 
-          ROOT=$(curl --silent --show-error --fail-with-body -G "$API/files" \
+          ROOT=$(curl -fsSG "$API/files" \
             -H "Authorization: Bearer $ACCESS_TOKEN" \
             --data-urlencode "q=name='SIXTH_GEAR_VI' and mimeType='application/vnd.google-apps.folder' and trashed=false" \
             --data-urlencode "fields=files(id,name)" \
@@ -49,7 +49,7 @@ jobs:
           ROOT_ID=$(echo "$ROOT" | jq -r '.files[0].id // empty')
           test -n "$ROOT_ID"
 
-          APPROVED=$(curl --silent --show-error --fail-with-body -G "$API/files" \
+          APPROVED=$(curl -fsSG "$API/files" \
             -H "Authorization: Bearer $ACCESS_TOKEN" \
             --data-urlencode "q=name='04_APPROVED' and mimeType='application/vnd.google-apps.folder' and '$ROOT_ID' in parents and trashed=false" \
             --data-urlencode "fields=files(id,name)" \
@@ -58,47 +58,67 @@ jobs:
           APPROVED_ID=$(echo "$APPROVED" | jq -r '.files[0].id // empty')
           test -n "$APPROVED_ID"
 
-          RESULT=$(curl --silent --show-error --fail-with-body -G "$API/files" \
+          RESULT=$(curl -fsSG "$API/files" \
             -H "Authorization: Bearer $ACCESS_TOKEN" \
             --data-urlencode "q='$APPROVED_ID' in parents and mimeType contains 'video/' and trashed=false" \
-            --data-urlencode "fields=files(id,name,mimeType,appProperties)" \
+            --data-urlencode "fields=files(id,name,appProperties)" \
             --data-urlencode "pageSize=1000")
 
           COUNT=$(echo "$RESULT" | jq '.files | length')
-          APPROVED_COUNT=0
-          UPLOADED_COUNT=0
-          REVIEW_COUNT=0
+          UPDATED=0
+          PRESERVED=0
 
           echo "Videos found: $COUNT"
 
           while IFS= read -r FILE; do
+            ID=$(echo "$FILE" | jq -r '.id')
             NAME=$(echo "$FILE" | jq -r '.name')
-            STATUS=$(echo "$FILE" | jq -r '.appProperties.sixthGearStatus // "not_set"')
+            STATUS=$(echo "$FILE" | jq -r '.appProperties.sixthGearStatus // empty')
+            APPROVAL=$(echo "$FILE" | jq -r '.appProperties.sixthGearApprovalSource // empty')
 
             echo "--------------------------------"
             echo "Video: $NAME"
-            echo "Current status: $STATUS"
+            echo "Status: ${STATUS:-unverified}"
 
-            case "$STATUS" in
-              approved)
-                APPROVED_COUNT=$((APPROVED_COUNT + 1))
-                echo "Eligible for uploader check."
-                ;;
-              uploaded)
-                UPLOADED_COUNT=$((UPLOADED_COUNT + 1))
-                echo "Already uploaded. No re-upload."
-                ;;
-              *)
-                REVIEW_COUNT=$((REVIEW_COUNT + 1))
-                echo "Not approved. Skipping."
-                ;;
-            esac
+            if [ "$STATUS" = "uploaded" ] || [ "$STATUS" = "uploading" ]; then
+              echo "Existing upload state preserved."
+              PRESERVED=$((PRESERVED + 1))
+              continue
+            fi
+
+            if [ "$STATUS" = "approved" ] && { [ "$APPROVAL" = "automated_verified" ] || [ "$APPROVAL" = "manual" ]; }; then
+              echo "Explicit approval record found. Preserved."
+              PRESERVED=$((PRESERVED + 1))
+              continue
+            fi
+
+            if [ "$STATUS" = "approved" ] || [ -z "$STATUS" ]; then
+              echo "Unverified approval detected. Blocking upload."
+
+              PAYLOAD=$(echo "$FILE" | jq \
+                '{appProperties: ((.appProperties // {}) + {
+                  sixthGearStatus: "pending_review",
+                  sixthGearReason: "approval_not_verified"
+                })}')
+
+              curl -fsS -X PATCH \
+                "$API/files/$ID?fields=id,name,appProperties" \
+                -H "Authorization: Bearer $ACCESS_TOKEN" \
+                -H "Content-Type: application/json" \
+                -d "$PAYLOAD" > /dev/null
+
+              UPDATED=$((UPDATED + 1))
+              echo "Status changed to pending_review."
+            else
+              echo "Existing non-approved status preserved."
+              PRESERVED=$((PRESERVED + 1))
+            fi
+
           done < <(echo "$RESULT" | jq -c '.files[]?')
 
           echo "================================"
-          echo "REGISTRY AUDIT COMPLETE"
-          echo "Total videos: $COUNT"
-          echo "Already approved: $APPROVED_COUNT"
-          echo "Already uploaded: $UPLOADED_COUNT"
-          echo "Not approved / review: $REVIEW_COUNT"
-          echo "No video was automatically approved."
+          echo "SAFE REGISTRY COMPLETED"
+          echo "Videos found: $COUNT"
+          echo "Blocked or updated: $UPDATED"
+          echo "Preserved: $PRESERVED"
+          echo "No unverified video was approved."
