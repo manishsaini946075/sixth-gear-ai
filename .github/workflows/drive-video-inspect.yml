@@ -3,26 +3,33 @@ name: SIXTH GEAR VI - Video Inspector
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "*/15 * * * *"
 
 permissions:
   contents: read
   id-token: write
 
+concurrency:
+  group: sixth-gear-vi-video-inspector
+  cancel-in-progress: false
+
 jobs:
   inspect-video:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
-      - name: Authenticate with Google Cloud
+      - name: Authenticate with Google Drive
         id: auth
         uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ vars.WIF_PROVIDER }}
           service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
           token_format: access_token
-          access_token_scopes: https://www.googleapis.com/auth/drive.readonly
+          access_token_scopes: https://www.googleapis.com/auth/drive
 
-      - name: Copyright and Permission Pre-check
+      - name: Copyright Review Gate
         env:
           DRIVE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
         shell: bash
@@ -31,78 +38,79 @@ jobs:
 
           API="https://www.googleapis.com/drive/v3/files"
 
-          root=$(curl -fsSG "$API" \
-            -H "Authorization: Bearer $DRIVE_ACCESS_TOKEN" \
-            --data-urlencode "q=name='SIXTH_GEAR_VI' and mimeType='application/vnd.google-apps.folder' and trashed=false" \
-            --data-urlencode "fields=files(id)" \
-            --data-urlencode "pageSize=100")
+          find_folder() {
+            local name="$1"
+            local parent="${2:-}"
 
-          root_id=$(echo "$root" | jq -r '.files[0].id // empty')
-          test -n "$root_id" || { echo "Main folder not found"; exit 1; }
+            local query="name='$name' and mimeType='application/vnd.google-apps.folder' and trashed=false"
 
-          incoming=$(curl -fsSG "$API" \
-            -H "Authorization: Bearer $DRIVE_ACCESS_TOKEN" \
-            --data-urlencode "q='$root_id' in parents and name='01_INCOMING' and mimeType='application/vnd.google-apps.folder' and trashed=false" \
-            --data-urlencode "fields=files(id)" \
-            --data-urlencode "pageSize=100")
-
-          folder_id=$(echo "$incoming" | jq -r '.files[0].id // empty')
-          test -n "$folder_id" || { echo "Incoming folder not found"; exit 1; }
-
-          files=$(curl -fsSG "$API" \
-            -H "Authorization: Bearer $DRIVE_ACCESS_TOKEN" \
-            --data-urlencode "q='$folder_id' in parents and mimeType contains 'video/' and trashed=false" \
-            --data-urlencode "fields=files(id,name,mimeType,size,description,videoMediaMetadata,modifiedTime)" \
-            --data-urlencode "pageSize=100")
-
-          echo "===== SIXTH GEAR VI COPYRIGHT PRE-CHECK ====="
-
-          total=0
-          declared=0
-          review=0
-
-          while IFS=$'\t' read -r id name mime size description width height duration; do
-            [ -n "$id" ] || continue
-            total=$((total + 1))
-
-            if echo "$description" | grep -Eiq 'SIXTH_GEAR_LICENSE[=: ]+YES' \
-              && echo "$description" | grep -Eiq 'SOURCE[=: ]+https?://' \
-              && echo "$description" | grep -Eiq 'PERMISSION[=: ]+.{5,}'; then
-              status="PERMISSION_DECLARED_AUDIO_REVIEW_REQUIRED"
-              declared=$((declared + 1))
-            else
-              status="REVIEW_REQUIRED_MISSING_PERMISSION_DETAILS"
-              review=$((review + 1))
+            if [ -n "$parent" ]; then
+              query="$query and '$parent' in parents"
             fi
 
-            echo ""
-            echo "Video: $name"
-            echo "File ID: $id"
-            echo "Format: $mime"
-            echo "Size: ${size:-Unknown} bytes"
-            echo "Resolution: ${width:-Unknown}x${height:-Unknown}"
-            echo "Duration: ${duration:-Unknown} ms"
-            echo "Pre-check: $status"
-            echo "------------------------------"
+            curl -fsSG "$API" \
+              -H "Authorization: Bearer $DRIVE_ACCESS_TOKEN" \
+              --data-urlencode "q=$query" \
+              --data-urlencode "fields=files(id,name)" \
+              --data-urlencode "pageSize=100" |
+              jq -r '.files[0].id // empty'
+          }
 
-          done < <(echo "$files" | jq -r '
-            .files[]? |
-            [
-              .id,
-              .name,
-              .mimeType,
-              (.size // "Unknown"),
-              (.description // ""),
-              (.videoMediaMetadata.width // "Unknown"),
-              (.videoMediaMetadata.height // "Unknown"),
-              (.videoMediaMetadata.durationMillis // "Unknown")
-            ] | @tsv
-          ')
+          ROOT_ID=$(find_folder "SIXTH_GEAR_VI")
+          test -n "$ROOT_ID" || {
+            echo "Main folder not found"
+            exit 1
+          }
 
-          echo ""
-          echo "===== PRE-CHECK SUMMARY ====="
-          echo "Videos scanned: $total"
-          echo "Permission declared: $declared"
-          echo "Needs review: $review"
-          echo "IMPORTANT: This is not a YouTube Content ID scan."
-          echo "No video is certified copyright-safe by this check."
+          INCOMING_ID=$(find_folder "01_INCOMING" "$ROOT_ID")
+          QUARANTINE_ID=$(find_folder "05_QUARANTINE" "$ROOT_ID")
+
+          test -n "$INCOMING_ID" || {
+            echo "Incoming folder not found"
+            exit 1
+          }
+
+          test -n "$QUARANTINE_ID" || {
+            echo "Quarantine folder not found"
+            exit 1
+          }
+
+          echo "===== SIXTH GEAR VI REVIEW GATE ====="
+
+          FILES=$(curl -fsSG "$API" \
+            -H "Authorization: Bearer $DRIVE_ACCESS_TOKEN" \
+            --data-urlencode "q='$INCOMING_ID' in parents and mimeType contains 'video/' and trashed=false" \
+            --data-urlencode "fields=files(id,name,mimeType,size)" \
+            --data-urlencode "pageSize=1000")
+
+          COUNT=$(echo "$FILES" | jq '.files | length')
+          echo "Incoming videos found: $COUNT"
+
+          MOVED=0
+
+          while IFS= read -r FILE; do
+            FILE_ID=$(echo "$FILE" | jq -r '.id')
+            FILE_NAME=$(echo "$FILE" | jq -r '.name')
+
+            echo "--------------------------------"
+            echo "Video: $FILE_NAME"
+            echo "Permission and audio risk: NOT VERIFIED"
+            echo "Decision: MANUAL REVIEW REQUIRED"
+
+            curl -fsS -X PATCH \
+              "$API/$FILE_ID" \
+              -H "Authorization: Bearer $DRIVE_ACCESS_TOKEN" \
+              --data-urlencode "addParents=$QUARANTINE_ID" \
+              --data-urlencode "removeParents=$INCOMING_ID" \
+              --data-urlencode "fields=id,name,parents" \
+              > /dev/null
+
+            echo "Moved to 05_QUARANTINE."
+            MOVED=$((MOVED + 1))
+
+          done < <(echo "$FILES" | jq -c '.files[]?')
+
+          echo "--------------------------------"
+          echo "Videos moved to quarantine: $MOVED"
+          echo "No video was certified copyright-safe."
+          echo "Manual review is required before approval."
