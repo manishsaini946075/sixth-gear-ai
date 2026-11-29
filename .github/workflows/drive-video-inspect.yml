@@ -22,7 +22,7 @@ jobs:
           token_format: access_token
           access_token_scopes: https://www.googleapis.com/auth/drive.readonly
 
-      - name: Inspect incoming videos
+      - name: Copyright and Permission Pre-check
         env:
           DRIVE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
         shell: bash
@@ -52,16 +52,57 @@ jobs:
           files=$(curl -fsSG "$API" \
             -H "Authorization: Bearer $DRIVE_ACCESS_TOKEN" \
             --data-urlencode "q='$folder_id' in parents and mimeType contains 'video/' and trashed=false" \
-            --data-urlencode "fields=files(id,name,mimeType,size,videoMediaMetadata,modifiedTime)" \
+            --data-urlencode "fields=files(id,name,mimeType,size,description,videoMediaMetadata,modifiedTime)" \
             --data-urlencode "pageSize=100")
 
-          echo "===== VIDEO INSPECTION REPORT ====="
+          echo "===== SIXTH GEAR VI COPYRIGHT PRE-CHECK ====="
 
-          echo "$files" | jq -r '
+          total=0
+          declared=0
+          review=0
+
+          while IFS=$'\t' read -r id name mime size description width height duration; do
+            [ -n "$id" ] || continue
+            total=$((total + 1))
+
+            if echo "$description" | grep -Eiq 'SIXTH_GEAR_LICENSE[=: ]+YES' \
+              && echo "$description" | grep -Eiq 'SOURCE[=: ]+https?://' \
+              && echo "$description" | grep -Eiq 'PERMISSION[=: ]+.{5,}'; then
+              status="PERMISSION_DECLARED_AUDIO_REVIEW_REQUIRED"
+              declared=$((declared + 1))
+            else
+              status="REVIEW_REQUIRED_MISSING_PERMISSION_DETAILS"
+              review=$((review + 1))
+            fi
+
+            echo ""
+            echo "Video: $name"
+            echo "File ID: $id"
+            echo "Format: $mime"
+            echo "Size: ${size:-Unknown} bytes"
+            echo "Resolution: ${width:-Unknown}x${height:-Unknown}"
+            echo "Duration: ${duration:-Unknown} ms"
+            echo "Pre-check: $status"
+            echo "------------------------------"
+
+          done < <(echo "$files" | jq -r '
             .files[]? |
-            "Name: \(.name)\nFormat: \(.mimeType)\nSize: \((.size // "Unknown") | tostring) bytes\nResolution: \((.videoMediaMetadata.width // "Unknown") | tostring)x\((.videoMediaMetadata.height // "Unknown") | tostring)\nDuration: \((.videoMediaMetadata.durationMillis // "Unknown") | tostring) ms\nFile ID: \(.id)\n------------------------------"
-          '
+            [
+              .id,
+              .name,
+              .mimeType,
+              (.size // "Unknown"),
+              (.description // ""),
+              (.videoMediaMetadata.width // "Unknown"),
+              (.videoMediaMetadata.height // "Unknown"),
+              (.videoMediaMetadata.durationMillis // "Unknown")
+            ] | @tsv
+          ')
 
-          count=$(echo "$files" | jq '.files | length')
-          echo "Videos inspected: $count"
-          echo "Video inspection completed!"
+          echo ""
+          echo "===== PRE-CHECK SUMMARY ====="
+          echo "Videos scanned: $total"
+          echo "Permission declared: $declared"
+          echo "Needs review: $review"
+          echo "IMPORTANT: This is not a YouTube Content ID scan."
+          echo "No video is certified copyright-safe by this check."
