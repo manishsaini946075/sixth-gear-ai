@@ -17,9 +17,14 @@ concurrency:
 jobs:
   inspect-video:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
 
     steps:
+      - name: Install video inspection tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg jq
+
       - name: Authenticate with Google Drive
         id: auth
         uses: google-github-actions/auth@v2
@@ -29,7 +34,7 @@ jobs:
           token_format: access_token
           access_token_scopes: https://www.googleapis.com/auth/drive
 
-      - name: Copyright Review Gate
+      - name: Inspect incoming videos
         env:
           DRIVE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
         shell: bash
@@ -37,11 +42,13 @@ jobs:
           set -euo pipefail
 
           API="https://www.googleapis.com/drive/v3/files"
+          MAX_BYTES=$((500 * 1024 * 1024))
+          MIN_SECONDS=1
+          MAX_SECONDS=180
 
           find_folder() {
             local name="$1"
             local parent="${2:-}"
-
             local query="name='$name' and mimeType='application/vnd.google-apps.folder' and trashed=false"
 
             if [ -n "$parent" ]; then
@@ -56,61 +63,118 @@ jobs:
               jq -r '.files[0].id // empty'
           }
 
+          echo "===== SIXTH GEAR VI VIDEO INSPECTOR ====="
+
           ROOT_ID=$(find_folder "SIXTH_GEAR_VI")
-          test -n "$ROOT_ID" || {
-            echo "Main folder not found"
-            exit 1
-          }
+          test -n "$ROOT_ID" || { echo "Root folder missing"; exit 1; }
 
           INCOMING_ID=$(find_folder "01_INCOMING" "$ROOT_ID")
+          PROCESSING_ID=$(find_folder "03_PROCESSING" "$ROOT_ID")
           QUARANTINE_ID=$(find_folder "05_QUARANTINE" "$ROOT_ID")
 
-          test -n "$INCOMING_ID" || {
-            echo "Incoming folder not found"
-            exit 1
-          }
-
-          test -n "$QUARANTINE_ID" || {
-            echo "Quarantine folder not found"
-            exit 1
-          }
-
-          echo "===== SIXTH GEAR VI REVIEW GATE ====="
+          test -n "$INCOMING_ID" || { echo "Incoming folder missing"; exit 1; }
+          test -n "$PROCESSING_ID" || { echo "Processing folder missing"; exit 1; }
+          test -n "$QUARANTINE_ID" || { echo "Quarantine folder missing"; exit 1; }
 
           FILES=$(curl -fsSG "$API" \
             -H "Authorization: Bearer $DRIVE_ACCESS_TOKEN" \
             --data-urlencode "q='$INCOMING_ID' in parents and mimeType contains 'video/' and trashed=false" \
-            --data-urlencode "fields=files(id,name,mimeType,size)" \
+            --data-urlencode "fields=files(id,name,mimeType,size,appProperties)" \
             --data-urlencode "pageSize=1000")
 
           COUNT=$(echo "$FILES" | jq '.files | length')
+          PASSED=0
+          QUARANTINED=0
+
           echo "Incoming videos found: $COUNT"
 
-          MOVED=0
+          update_file() {
+            local file_id="$1"
+            local destination="$2"
+            local status="$3"
+            local reason="$4"
+            local duration="$5"
+
+            local payload
+            payload=$(jq -n \
+              --arg status "$status" \
+              --arg reason "$reason" \
+              --arg duration "$duration" \
+              '{
+                appProperties: {
+                  sixthGearStatus: $status,
+                  sixthGearInspectionReason: $reason,
+                  sixthGearDurationSeconds: $duration,
+                  sixthGearSourcePolicy: "user_declared_dattrax_permission",
+                  sixthGearPermissionEvidence: "user_declared"
+                }
+              }')
+
+            curl -fsS -X PATCH \
+              "$API/$file_id?addParents=$destination&removeParents=$INCOMING_ID&fields=id,name,parents,appProperties" \
+              -H "Authorization: Bearer $DRIVE_ACCESS_TOKEN" \
+              -H "Content-Type: application/json" \
+              -d "$payload" > /dev/null
+          }
 
           while IFS= read -r FILE; do
             FILE_ID=$(echo "$FILE" | jq -r '.id')
             FILE_NAME=$(echo "$FILE" | jq -r '.name')
+            MIME=$(echo "$FILE" | jq -r '.mimeType // empty')
+            SIZE=$(echo "$FILE" | jq -r '.size // 0')
 
             echo "--------------------------------"
-            echo "Video: $FILE_NAME"
-            echo "Permission and audio risk: NOT VERIFIED"
-            echo "Decision: MANUAL REVIEW REQUIRED"
+            echo "Inspecting: $FILE_NAME"
 
-            curl -fsS -X PATCH \
-              "$API/$FILE_ID" \
-              -H "Authorization: Bearer $DRIVE_ACCESS_TOKEN" \
-              --data-urlencode "addParents=$QUARANTINE_ID" \
-              --data-urlencode "removeParents=$INCOMING_ID" \
-              --data-urlencode "fields=id,name,parents" \
-              > /dev/null
+            REASON=""
+            DURATION=""
 
-            echo "Moved to 05_QUARANTINE."
-            MOVED=$((MOVED + 1))
+            if [[ "$MIME" != video/* ]]; then
+              REASON="unsupported_mime_type"
+            elif ! [[ "$SIZE" =~ ^[0-9]+$ ]] || [ "$SIZE" -le 0 ] || [ "$SIZE" -gt "$MAX_BYTES" ]; then
+              REASON="invalid_or_over_500mb_file"
+            else
+              TEMP_FILE=$(mktemp)
+              if ! curl -fsSL \
+                -H "Authorization: Bearer $DRIVE_ACCESS_TOKEN" \
+                "$API/$FILE_ID?alt=media" \
+                -o "$TEMP_FILE"; then
+                REASON="download_failed"
+              elif [ ! -s "$TEMP_FILE" ]; then
+                REASON="empty_video_file"
+              else
+                DURATION=$(ffprobe -v error \
+                  -show_entries format=duration \
+                  -of default=noprint_wrappers=1:nokey=1 \
+                  "$TEMP_FILE" 2>/dev/null || true)
+
+                if ! [[ "$DURATION" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+                  REASON="unreadable_video"
+                elif ! awk -v d="$DURATION" -v min="$MIN_SECONDS" -v max="$MAX_SECONDS" \
+                  'BEGIN { exit !(d >= min && d <= max) }'; then
+                  REASON="duration_outside_1_to_180_seconds"
+                fi
+              fi
+              rm -f "$TEMP_FILE"
+            fi
+
+            if [ -z "$REASON" ]; then
+              update_file "$FILE_ID" "$PROCESSING_ID" "inspected" "technical_checks_passed" "$DURATION"
+              echo "Technical checks passed."
+              echo "Moved to 03_PROCESSING."
+              PASSED=$((PASSED + 1))
+            else
+              update_file "$FILE_ID" "$QUARANTINE_ID" "quarantined" "$REASON" "$DURATION"
+              echo "Technical check failed: $REASON"
+              echo "Moved to 05_QUARANTINE."
+              QUARANTINED=$((QUARANTINED + 1))
+            fi
 
           done < <(echo "$FILES" | jq -c '.files[]?')
 
-          echo "--------------------------------"
-          echo "Videos moved to quarantine: $MOVED"
-          echo "No video was certified copyright-safe."
-          echo "Manual review is required before approval."
+          echo "================================"
+          echo "VIDEO INSPECTION COMPLETED"
+          echo "Incoming videos: $COUNT"
+          echo "Passed technical checks: $PASSED"
+          echo "Quarantined: $QUARANTINED"
+          echo "Copyright clearance: NOT VERIFIED"
