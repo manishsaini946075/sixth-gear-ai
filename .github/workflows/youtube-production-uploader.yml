@@ -3,6 +3,8 @@ name: SIXTH GEAR VI - Production YouTube Uploader
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "*/15 * * * *"
 
 permissions:
   contents: read
