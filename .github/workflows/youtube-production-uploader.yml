@@ -3,8 +3,7 @@ name: SIXTH GEAR VI - Production YouTube Uploader
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "*/15 * * * *"
+
   workflow_run:
     workflows:
       - "SIXTH GEAR VI - Duplicate Protection Registry"
