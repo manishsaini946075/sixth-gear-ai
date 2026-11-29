@@ -3,6 +3,8 @@ name: SIXTH GEAR VI - Duplicate Protection Registry
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "*/15 * * * *"
 
 permissions:
   contents: read
@@ -15,6 +17,7 @@ concurrency:
 jobs:
   register-approved-videos:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Authenticate with Google Drive
@@ -26,7 +29,7 @@ jobs:
           token_format: access_token
           access_token_scopes: https://www.googleapis.com/auth/drive
 
-      - name: Register approved videos safely
+      - name: Safely audit approved videos
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
         shell: bash
@@ -35,9 +38,7 @@ jobs:
 
           API="https://www.googleapis.com/drive/v3"
 
-          echo "===== SIXTH GEAR VI DUPLICATE REGISTRY ====="
-
-          echo "Finding project root..."
+          echo "===== SIXTH GEAR VI SAFE REGISTRY ====="
 
           ROOT=$(curl --silent --show-error --fail-with-body -G "$API/files" \
             -H "Authorization: Bearer $ACCESS_TOKEN" \
@@ -48,10 +49,6 @@ jobs:
           ROOT_ID=$(echo "$ROOT" | jq -r '.files[0].id // empty')
           test -n "$ROOT_ID"
 
-          echo "Root folder verified."
-
-          echo "Finding approved folder..."
-
           APPROVED=$(curl --silent --show-error --fail-with-body -G "$API/files" \
             -H "Authorization: Bearer $ACCESS_TOKEN" \
             --data-urlencode "q=name='04_APPROVED' and mimeType='application/vnd.google-apps.folder' and '$ROOT_ID' in parents and trashed=false" \
@@ -61,10 +58,6 @@ jobs:
           APPROVED_ID=$(echo "$APPROVED" | jq -r '.files[0].id // empty')
           test -n "$APPROVED_ID"
 
-          echo "Approved folder verified."
-
-          echo "Scanning approved videos..."
-
           RESULT=$(curl --silent --show-error --fail-with-body -G "$API/files" \
             -H "Authorization: Bearer $ACCESS_TOKEN" \
             --data-urlencode "q='$APPROVED_ID' in parents and mimeType contains 'video/' and trashed=false" \
@@ -72,53 +65,40 @@ jobs:
             --data-urlencode "pageSize=1000")
 
           COUNT=$(echo "$RESULT" | jq '.files | length')
+          APPROVED_COUNT=0
+          UPLOADED_COUNT=0
+          REVIEW_COUNT=0
 
           echo "Videos found: $COUNT"
-
-          REGISTERED=0
-          PRESERVED=0
 
           while IFS= read -r FILE; do
-            FILE_ID=$(echo "$FILE" | jq -r '.id')
-            FILE_NAME=$(echo "$FILE" | jq -r '.name')
-            OLD_STATUS=$(echo "$FILE" | jq -r '.appProperties.sixthGearStatus // empty')
+            NAME=$(echo "$FILE" | jq -r '.name')
+            STATUS=$(echo "$FILE" | jq -r '.appProperties.sixthGearStatus // "not_set"')
 
             echo "--------------------------------"
-            echo "Video: $FILE_NAME"
-            echo "Drive ID: $FILE_ID"
+            echo "Video: $NAME"
+            echo "Current status: $STATUS"
 
-            if [ -n "$OLD_STATUS" ]; then
-              echo "Existing status: $OLD_STATUS"
-              echo "Existing status preserved."
-              PRESERVED=$((PRESERVED + 1))
-              continue
-            fi
-
-            echo "Registering video as approved..."
-
-            PAYLOAD=$(echo "$FILE" | jq \
-              '{appProperties: ((.appProperties // {}) + {sixthGearStatus:"approved"})}')
-
-            UPDATED=$(curl --silent --show-error --fail-with-body \
-              -X PATCH \
-              "$API/files/$FILE_ID?fields=id,name,appProperties" \
-              -H "Authorization: Bearer $ACCESS_TOKEN" \
-              -H "Content-Type: application/json" \
-              -d "$PAYLOAD")
-
-            NEW_STATUS=$(echo "$UPDATED" | jq -r '.appProperties.sixthGearStatus // empty')
-
-            test "$NEW_STATUS" = "approved"
-
-            echo "Status verified: $NEW_STATUS"
-
-            REGISTERED=$((REGISTERED + 1))
-
-          done < <(echo "$RESULT" | jq -c '.files[]')
+            case "$STATUS" in
+              approved)
+                APPROVED_COUNT=$((APPROVED_COUNT + 1))
+                echo "Eligible for uploader check."
+                ;;
+              uploaded)
+                UPLOADED_COUNT=$((UPLOADED_COUNT + 1))
+                echo "Already uploaded. No re-upload."
+                ;;
+              *)
+                REVIEW_COUNT=$((REVIEW_COUNT + 1))
+                echo "Not approved. Skipping."
+                ;;
+            esac
+          done < <(echo "$RESULT" | jq -c '.files[]?')
 
           echo "================================"
-          echo "REGISTRY SUMMARY"
-          echo "Videos found: $COUNT"
-          echo "Newly registered: $REGISTERED"
-          echo "Existing statuses preserved: $PRESERVED"
-          echo "Duplicate registry completed!"
+          echo "REGISTRY AUDIT COMPLETE"
+          echo "Total videos: $COUNT"
+          echo "Already approved: $APPROVED_COUNT"
+          echo "Already uploaded: $UPLOADED_COUNT"
+          echo "Not approved / review: $REVIEW_COUNT"
+          echo "No video was automatically approved."
